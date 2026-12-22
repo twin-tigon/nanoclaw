@@ -25,7 +25,7 @@ import {
   getMessagingGroupByPlatform,
   getMessagingGroupForOwnDestination,
 } from './db/messaging-groups.js';
-import { clearDeliveryAttempt, recordDeliveryAttempt } from './db/coordination.js';
+import { clearDeliveryAttempt, getDeliveryAttempt, recordDeliveryAttempt } from './db/coordination.js';
 import { runGuarded, type DeliveryGuardSpec, type GuardedDeliveryHandler } from './delivery-guard.js';
 import { isUnguarded, type Unguarded } from './guard/index.js';
 import { mapConcurrent } from './concurrency.js';
@@ -41,6 +41,30 @@ import type { OutboundMessage } from './mailbox/index.js';
 const ACTIVE_POLL_MS = 1000;
 const SWEEP_POLL_MS = 60_000;
 const MAX_DELIVERY_ATTEMPTS = 3;
+/**
+ * Waits between tries when the channel can't be reached at all (DNS or
+ * connection failure), about 10 minutes in total. Other errors are the
+ * platform refusing the message, where MAX_DELIVERY_ATTEMPTS quick tries do.
+ */
+const UNREACHABLE_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000, 120_000, 180_000, 180_000];
+const UNREACHABLE_CODES = new Set([
+  'EAI_AGAIN',
+  'ENOTFOUND',
+  'ECONNREFUSED',
+  'ENETUNREACH',
+  'EHOSTUNREACH',
+  'ETIMEDOUT',
+  'UND_ERR_CONNECT_TIMEOUT',
+]);
+
+function isUnreachable(err: unknown): boolean {
+  for (let e = err, depth = 0; e instanceof Error && depth < 5; e = e.cause, depth++) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code && UNREACHABLE_CODES.has(code)) return true;
+    if (e instanceof TypeError && e.message === 'fetch failed' && !e.cause) return true;
+  }
+  return false;
+}
 /**
  * Sessions drained in parallel per poll tick. A visit is one mailbox round
  * trip (read the queue) plus the channel sends; serially, a tick scaled as
@@ -61,14 +85,19 @@ const DELIVERY_CONCURRENCY = 8;
  * give-up decision for this tick (the message just retries next poll), and a
  * failed clear leaves a stale row the next lifecycle of the same id clears.
  */
-async function recordAttemptRow(messageId: string, sessionId: string, err: unknown): Promise<number | null> {
+async function recordAttemptRow(
+  messageId: string,
+  sessionId: string,
+  err: unknown,
+  nextAttemptAt: string | null,
+): Promise<number | null> {
   /* eslint-disable no-catch-all/no-catch-all -- attempt bookkeeping must never break delivery */
   try {
     return await recordDeliveryAttempt({
       messageId,
       sessionId,
       now: new Date().toISOString(),
-      nextAttemptAt: null,
+      nextAttemptAt,
       error: err instanceof Error ? err.message : String(err),
     });
   } catch (recordErr) {
@@ -78,6 +107,19 @@ async function recordAttemptRow(messageId: string, sessionId: string, err: unkno
       err: recordErr,
     });
     return null;
+  }
+  /* eslint-enable no-catch-all/no-catch-all */
+}
+
+async function readAttemptRow(messageId: string): Promise<{ attempts: number; waiting: boolean }> {
+  /* eslint-disable no-catch-all/no-catch-all -- attempt bookkeeping must never break delivery */
+  try {
+    const row = await getDeliveryAttempt(messageId);
+    const next = row?.next_attempt_at;
+    return { attempts: row?.attempts ?? 0, waiting: !!next && Date.parse(next) > Date.now() };
+  } catch (err) {
+    log.warn('Failed to read delivery attempt row', { messageId, err });
+    return { attempts: 0, waiting: false };
   }
   /* eslint-enable no-catch-all/no-catch-all */
 }
@@ -294,7 +336,17 @@ async function drainSession(session: Session): Promise<void> {
     }
   }
 
+  // Conversations waiting out an unreachable channel: later messages to the
+  // same place wait too, so a multi-part reply still arrives in order.
+  const waiting = new Set<string>();
   for (const msg of pending) {
+    const conversation = msg.platformId ? `${msg.channelType}|${msg.platformId}|${msg.threadId ?? ''}` : null;
+    if (conversation && waiting.has(conversation)) continue;
+    const previous = await readAttemptRow(msg.id);
+    if (previous.waiting) {
+      if (conversation) waiting.add(conversation);
+      continue;
+    }
     try {
       const platformMsgId = await deliverMessage(msg, session);
       await withExistingMailboxSession(agentGroup.id, session.id, (mailbox) =>
@@ -330,8 +382,13 @@ async function drainSession(session: Session): Promise<void> {
         }
       }
     } catch (err) {
-      const attempts = await recordAttemptRow(msg.id, session.id, err);
-      if (attempts !== null && attempts >= MAX_DELIVERY_ATTEMPTS) {
+      const unreachable = isUnreachable(err);
+      const delay = unreachable ? UNREACHABLE_RETRY_DELAYS_MS[previous.attempts] : undefined;
+      const nextAttemptAt = delay === undefined ? null : new Date(Date.now() + delay).toISOString();
+      const attempts = await recordAttemptRow(msg.id, session.id, err, nextAttemptAt);
+      const maxAttempts = unreachable ? UNREACHABLE_RETRY_DELAYS_MS.length + 1 : MAX_DELIVERY_ATTEMPTS;
+      if (unreachable && conversation) waiting.add(conversation);
+      if (attempts !== null && attempts >= maxAttempts) {
         log.error('Message delivery failed permanently, giving up', {
           messageId: msg.id,
           sessionId: session.id,
@@ -354,7 +411,8 @@ async function drainSession(session: Session): Promise<void> {
           sessionId: session.id,
           // null: the bookkeeping write itself failed; count unknown this tick.
           attempt: attempts,
-          maxAttempts: MAX_DELIVERY_ATTEMPTS,
+          maxAttempts,
+          nextAttemptAt,
           err,
         });
       }

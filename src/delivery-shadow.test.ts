@@ -139,3 +139,70 @@ describe('delivery attempt shadow rows', () => {
     expect(await getDeliveryAttempt('out-clean')).toBeUndefined();
   });
 });
+
+describe('unreachable channel', () => {
+  const dnsFailure = () =>
+    new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo EAI_AGAIN'), { code: 'EAI_AGAIN' }) });
+
+  afterEach(() => vi.useRealTimers());
+
+  it('waits between tries, keeps the order, and delivers once the network is back', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    insertOutbound('ag-1', session.id, 'out-1');
+    insertOutbound('ag-1', session.id, 'out-2');
+
+    let down = true;
+    let calls = 0;
+    setDeliveryAdapter({
+      async deliver() {
+        calls++;
+        if (down) throw dnsFailure();
+        return `plat-${calls}`;
+      },
+    });
+
+    for (let i = 0; i < 5; i++) await deliverSessionMessages(session);
+    expect(calls).toBe(1);
+    expect((await getDeliveryAttempt('out-1'))?.next_attempt_at).toBeTruthy();
+    expect(await getDeliveryAttempt('out-2')).toBeUndefined();
+
+    vi.setSystemTime(Date.now() + 2_500);
+    await deliverSessionMessages(session);
+    expect(calls).toBe(2);
+
+    down = false;
+    vi.setSystemTime(Date.now() + 5_500);
+    await deliverSessionMessages(session);
+    expect(calls).toBe(4);
+    expect(await getDeliveryAttempt('out-1')).toBeUndefined();
+  });
+
+  it('gives up after about ten minutes', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await seedAgentAndChannel();
+    const { session } = await resolveSession('ag-1', 'mg-1', null, 'shared');
+    insertOutbound('ag-1', session.id, 'out-1');
+    let calls = 0;
+    setDeliveryAdapter({
+      async deliver() {
+        calls++;
+        throw dnsFailure();
+      },
+    });
+
+    const start = Date.now();
+    let last = start;
+    while (Date.now() - start < 20 * 60_000) {
+      const before = calls;
+      await deliverSessionMessages(session);
+      if (calls > before) last = Date.now();
+      vi.setSystemTime(Date.now() + 1_000);
+    }
+    expect(calls).toBe(9);
+    expect(last - start).toBeGreaterThan(9 * 60_000);
+    expect(last - start).toBeLessThan(11 * 60_000);
+    expect(await getDeliveryAttempt('out-1')).toBeUndefined();
+  });
+});
